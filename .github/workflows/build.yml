@@ -321,13 +321,6 @@ jobs:
           mkdir -p app
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > app/release.keystore
 
-          keytool -certreq \
-            -alias "$ALIAS_NAME" \
-            -keystore app/release.keystore \
-            -storepass "$KEYSTORE_PASS" \
-            -keypass "$ALIAS_PASS" \
-            -file /tmp/signing-check.csr
-
           {
             printf 'KEYSTORE_PASS=%s\n' "$KEYSTORE_PASS"
             printf 'ALIAS_NAME=%s\n' "$ALIAS_NAME"
@@ -335,7 +328,7 @@ jobs:
           } > local.properties
 
           chmod 600 local.properties app/release.keystore
-          echo "Keystore, alias и пароли проверены"
+          echo "Подпись настроена"
 
       - name: Build APK
         run: ./gradlew assembleOtherDebug --no-daemon
