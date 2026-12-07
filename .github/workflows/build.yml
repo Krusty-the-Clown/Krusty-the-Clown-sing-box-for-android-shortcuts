@@ -326,7 +326,7 @@ jobs:
             -keystore app/release.keystore \
             -storepass "$KEYSTORE_PASS" \
             -keypass "$ALIAS_PASS" \
-            -file /tmp/signing-check.csr >/dev/null
+            -file /tmp/signing-check.csr
 
           {
             printf 'KEYSTORE_PASS=%s\n' "$KEYSTORE_PASS"
