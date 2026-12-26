@@ -19,7 +19,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           ref: main
           submodules: recursive
@@ -91,20 +91,20 @@ jobs:
               fi
 
               AAR_ARTIFACT=$(gh api "repos/SagerNet/sing-box/actions/runs/${RUN_CHECK}/artifacts" \
-                -q '.artifacts[] | select(.name | test("^libbox-android-"; "i")) | .name' | head -n1 || true)
+                -q '.artifacts[] | select(.name | test("^libbox-android-arm64$"; "i")) | .name' | head -n1 || true)
 
               if [ -n "$AAR_ARTIFACT" ]; then
-                echo "✅ У тега $CAND_TAG есть готовый .aar-артефакт ($AAR_ARTIFACT в сборке $RUN_CHECK)"
+                echo "✅ У тега $CAND_TAG есть готовый arm64-артефакт ($AAR_ARTIFACT в сборке $RUN_CHECK)"
                 TARGET_TAG="$CAND_TAG"
                 CORE_SHA="$CAND_SHA"
                 break
               else
-                echo "⏭️  У тега $CAND_TAG сборка Build есть, но .aar-артефакта нет, пробуем следующий"
+                echo "⏭️  У тега $CAND_TAG сборка Build есть, но артефакта libbox-android-arm64 нет, пробуем следующий"
               fi
             done <<< "$CANDIDATES"
 
             if [ -z "$TARGET_TAG" ]; then
-              echo "❌ Ни у одного тега не нашлось готовой CI-сборки Build с .aar"
+              echo "❌ Ни у одного тега не нашлось готовой CI-сборки Build с libbox-android-arm64"
               exit 1
             fi
           fi
@@ -113,7 +113,7 @@ jobs:
           echo "TARGET_TAG=$TARGET_TAG" >> "$GITHUB_ENV"
           echo "CORE_SHA=$CORE_SHA" >> "$GITHUB_ENV"
 
-      - name: Download official libbox.aar (with clean fallback to source build)
+      - name: Download official arm64 libbox.aar (non-legacy, with fallback)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -129,33 +129,36 @@ jobs:
             exit 0
           fi
 
-          ARTIFACT_NAMES=$(gh api "repos/SagerNet/sing-box/actions/runs/${RUN_ID}/artifacts" \
-            -q '.artifacts[] | select(.name | test("android|aar|libbox"; "i")) | .name' || true)
+          ARTIFACT_NAME=$(gh api "repos/SagerNet/sing-box/actions/runs/${RUN_ID}/artifacts" \
+            -q '.artifacts[] | select(.name | test("^libbox-android-arm64$"; "i")) | .name' | head -n1 || true)
 
-          if [ -z "$ARTIFACT_NAMES" ]; then
-            echo "⚠️ В сборке $RUN_ID нет android/aar/libbox артефактов — перехожу на сборку из исходников"
+          if [ -z "$ARTIFACT_NAME" ]; then
+            echo "⚠️ В сборке $RUN_ID нет артефакта libbox-android-arm64 — перехожу на сборку из исходников"
             echo "SKIP_PREBUILT=1" >> "$GITHUB_ENV"
             exit 0
           fi
 
-          while IFS= read -r NAME; do
-            [ -z "$NAME" ] && continue
-            echo "Скачиваю артефакт: $NAME"
-            gh run download "$RUN_ID" -R SagerNet/sing-box -n "$NAME" -D "/tmp/artifacts/$NAME" || true
-          done <<< "$ARTIFACT_NAMES"
+          rm -rf /tmp/artifacts
+          echo "Скачиваю только нужный артефакт: $ARTIFACT_NAME"
+          gh run download "$RUN_ID" -R SagerNet/sing-box -n "$ARTIFACT_NAME" -D "/tmp/artifacts/$ARTIFACT_NAME" || true
+
+          echo "Файлы .aar внутри артефакта:"
+          find /tmp/artifacts -type f -name "*.aar" 2>/dev/null | sort || true
 
           FOUND=0
-          while IFS= read -r aar_file; do
-            if unzip -l "$aar_file" | grep -q "arm64-v8a/libbox.so"; then
-              echo "✅ Найдено ядро $TARGET_TAG в: $aar_file"
-              cp "$aar_file" app/libs/libbox.aar
-              FOUND=1
-              break
-            fi
-          done < <(find /tmp/artifacts -type f -name "*.aar" 2>/dev/null || true)
+          for pattern in "libbox.aar" "*.aar"; do
+            while IFS= read -r aar_file; do
+              if unzip -l "$aar_file" | grep "arm64-v8a/libbox.so" >/dev/null; then
+                echo "✅ Выбрано современное (не legacy) ядро $TARGET_TAG: $aar_file"
+                cp "$aar_file" app/libs/libbox.aar
+                FOUND=1
+                break 2
+              fi
+            done < <(find /tmp/artifacts -type f -name "$pattern" ! -iname "*legacy*" 2>/dev/null | sort || true)
+          done
 
           if [ "$FOUND" -eq 0 ]; then
-            echo "⚠️ Подходящего .aar не найдено — перехожу на сборку из исходников"
+            echo "⚠️ Обычный (не legacy) libbox.aar с arm64-v8a/libbox.so не найден — перехожу на сборку из исходников"
             echo "SKIP_PREBUILT=1" >> "$GITHUB_ENV"
           fi
 
@@ -202,7 +205,7 @@ jobs:
           echo "Собираю через официальный скрипт cmd/internal/build_libbox..."
           go run ./cmd/internal/build_libbox -target android
 
-          AAR_PATH=$(find /tmp/sing-box-src -maxdepth 2 -name "libbox.aar" | head -n1 || true)
+          AAR_PATH=$(find /tmp/sing-box-src -maxdepth 2 -name "libbox.aar" ! -iname "*legacy*" | head -n1 || true)
           if [ -z "$AAR_PATH" ]; then
             echo "❌ build_libbox не создал libbox.aar"
             exit 1
@@ -466,7 +469,6 @@ jobs:
                           startOrOpenApp()
                           finishSilently()
                       }
-                      else -> Unit
                   }
               }
 
@@ -536,11 +538,11 @@ jobs:
           fi
 
           MANIFEST_DUMP=$("$BUILD_TOOLS/aapt2" dump xmltree "$APK" --file AndroidManifest.xml)
-          echo "$MANIFEST_DUMP" | grep -q "io.nekohasekai.sfa.ShortcutActivity" || {
+          echo "$MANIFEST_DUMP" | grep "io.nekohasekai.sfa.ShortcutActivity" >/dev/null || {
             echo "❌ ShortcutActivity не попала в итоговый AndroidManifest.xml"
             exit 1
           }
-          echo "$MANIFEST_DUMP" | grep -q "android.app.shortcuts" || {
+          echo "$MANIFEST_DUMP" | grep "android.app.shortcuts" >/dev/null || {
             echo "❌ meta-data android.app.shortcuts не попала в итоговый AndroidManifest.xml"
             exit 1
           }
@@ -605,7 +607,7 @@ jobs:
           echo "✅ Релиз опубликован: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${REL_TAG}"
 
       - name: Upload APK (arm64-v8a)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: sing-box-release-arm64-v8a
           path: app/build/outputs/apk/other/release/*-arm64-v8a*.apk
