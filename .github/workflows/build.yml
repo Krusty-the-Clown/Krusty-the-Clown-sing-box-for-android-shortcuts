@@ -15,6 +15,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -26,6 +28,7 @@ jobs:
       - name: Checkout requested app ref (if specified)
         if: ${{ github.event.inputs.app_ref != '' }}
         run: |
+          set -euo pipefail
           echo "Переключаюсь на явно указанный ref: ${{ github.event.inputs.app_ref }}"
           git fetch origin "${{ github.event.inputs.app_ref }}" || true
           git checkout "${{ github.event.inputs.app_ref }}"
@@ -40,13 +43,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           MANUAL_TAG="${{ github.event.inputs.core_tag }}"
 
           if [ -n "$MANUAL_TAG" ]; then
-            echo "Указан тег вручную: $MANUAL_TAG"
-            CORE_SHA=$(gh api "repos/SagerNet/sing-box/git/ref/tags/$MANUAL_TAG" -q '.object.sha')
-            if [ -z "$CORE_SHA" ] || [ "$CORE_SHA" == "null" ]; then
-              echo "❌ Тег $MANUAL_TAG не найден в репозитории SagerNet/sing-box"
+            echo "Указан ref ядра вручную: $MANUAL_TAG"
+            CORE_SHA=$(gh api "repos/SagerNet/sing-box/commits/${MANUAL_TAG}" -q '.sha' 2>/dev/null || true)
+            if [ -z "$CORE_SHA" ] || [ "$CORE_SHA" = "null" ]; then
+              echo "❌ Ref $MANUAL_TAG не найден в репозитории SagerNet/sing-box"
               exit 1
             fi
             TARGET_TAG="$MANUAL_TAG"
@@ -74,22 +78,23 @@ jobs:
             fi
 
             TARGET_TAG=""
+            CORE_SHA=""
             while IFS= read -r line; do
               CAND_TAG=$(echo "$line" | awk '{print $1}')
               CAND_SHA=$(echo "$line" | awk '{print $2}')
               RUN_CHECK=$(gh api "repos/SagerNet/sing-box/actions/runs?head_sha=${CAND_SHA}&status=success" \
-                -q '.workflow_runs[] | select(.name=="Build") | .id' | head -n1)
+                -q '.workflow_runs[] | select(.name=="Build") | .id' | head -n1 || true)
 
               if [ -z "$RUN_CHECK" ]; then
                 echo "⏭️  У тега $CAND_TAG нет готовой CI-сборки Build, пробуем следующий по свежести"
                 continue
               fi
 
-              AAR_ARTIFACT=$(gh api repos/SagerNet/sing-box/actions/runs/$RUN_CHECK/artifacts \
-                -q '.artifacts[] | select(.name | test("^libbox-android-"; "i")) | .name' | head -n1)
+              AAR_ARTIFACT=$(gh api "repos/SagerNet/sing-box/actions/runs/${RUN_CHECK}/artifacts" \
+                -q '.artifacts[] | select(.name | test("^libbox-android-"; "i")) | .name' | head -n1 || true)
 
               if [ -n "$AAR_ARTIFACT" ]; then
-                echo "✅ У тега $CAND_TAG есть готовый .aar-артефакт ($AAR_ARTIFACT в сборке $RUN_CHECK) — используем его"
+                echo "✅ У тега $CAND_TAG есть готовый .aar-артефакт ($AAR_ARTIFACT в сборке $RUN_CHECK)"
                 TARGET_TAG="$CAND_TAG"
                 CORE_SHA="$CAND_SHA"
                 break
@@ -104,77 +109,100 @@ jobs:
             fi
           fi
 
-          echo "Тег ядра: $TARGET_TAG ($CORE_SHA)"
-          echo "TARGET_TAG=$TARGET_TAG" >> $GITHUB_ENV
-          echo "CORE_SHA=$CORE_SHA" >> $GITHUB_ENV
+          echo "Тег/ref ядра: $TARGET_TAG ($CORE_SHA)"
+          echo "TARGET_TAG=$TARGET_TAG" >> "$GITHUB_ENV"
+          echo "CORE_SHA=$CORE_SHA" >> "$GITHUB_ENV"
 
-      - name: Download official libbox.aar (matching resolved tag)
+      - name: Download official libbox.aar (with clean fallback to source build)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           mkdir -p app/libs
+
           RUN_ID=$(gh api "repos/SagerNet/sing-box/actions/runs?head_sha=${CORE_SHA}&status=success" \
-            -q '.workflow_runs[] | select(.name=="Build") | .id' | head -n1)
+            -q '.workflow_runs[] | select(.name=="Build") | .id' | head -n1 || true)
 
           if [ -z "$RUN_ID" ]; then
-            echo "❌ Успешного прогона workflow Build для коммита $CORE_SHA не нашлось"
-            exit 1
+            echo "⚠️ Успешной CI-сборки Build для коммита $CORE_SHA нет — перехожу на сборку из исходников"
+            echo "SKIP_PREBUILT=1" >> "$GITHUB_ENV"
+            exit 0
           fi
 
-          ARTIFACT_NAMES=$(gh api repos/SagerNet/sing-box/actions/runs/$RUN_ID/artifacts \
-            -q '.artifacts[] | select(.name | test("android|aar|libbox"; "i")) | .name')
+          ARTIFACT_NAMES=$(gh api "repos/SagerNet/sing-box/actions/runs/${RUN_ID}/artifacts" \
+            -q '.artifacts[] | select(.name | test("android|aar|libbox"; "i")) | .name' || true)
 
           if [ -z "$ARTIFACT_NAMES" ]; then
-            echo "❌ Среди артефактов сборки $RUN_ID нет ничего похожего на android/aar/libbox"
-            exit 1
+            echo "⚠️ В сборке $RUN_ID нет android/aar/libbox артефактов — перехожу на сборку из исходников"
+            echo "SKIP_PREBUILT=1" >> "$GITHUB_ENV"
+            exit 0
           fi
 
           while IFS= read -r NAME; do
+            [ -z "$NAME" ] && continue
             echo "Скачиваю артефакт: $NAME"
-            gh run download $RUN_ID -R SagerNet/sing-box -n "$NAME" -D "/tmp/artifacts/$NAME"
+            gh run download "$RUN_ID" -R SagerNet/sing-box -n "$NAME" -D "/tmp/artifacts/$NAME" || true
           done <<< "$ARTIFACT_NAMES"
 
           FOUND=0
-          for aar_file in $(find /tmp/artifacts -type f -name "*.aar"); do
+          while IFS= read -r aar_file; do
             if unzip -l "$aar_file" | grep -q "arm64-v8a/libbox.so"; then
               echo "✅ Найдено ядро $TARGET_TAG в: $aar_file"
               cp "$aar_file" app/libs/libbox.aar
               FOUND=1
               break
             fi
-          done
+          done < <(find /tmp/artifacts -type f -name "*.aar" 2>/dev/null || true)
 
-          if [ $FOUND -eq 0 ]; then
-            echo "⚠️ Готового .aar нет — компилирую из исходников через официальный build_libbox"
-            echo "SKIP_PREBUILT=1" >> $GITHUB_ENV
+          if [ "$FOUND" -eq 0 ]; then
+            echo "⚠️ Подходящего .aar не найдено — перехожу на сборку из исходников"
+            echo "SKIP_PREBUILT=1" >> "$GITHUB_ENV"
           fi
 
       - name: Build libbox.aar from source (official build_libbox script, fallback)
         if: ${{ env.SKIP_PREBUILT == '1' }}
         run: |
-          set -e
-          echo "Ставлю NDK 28.0.13004108 (требуется для компиляции cronet-go и самого проекта)..."
-          echo "y" | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --install "ndk;28.0.13004108" > /dev/null
+          set -euo pipefail
+          echo "Ставлю NDK 28.0.13004108..."
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;28.0.13004108" > /dev/null || true
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.0.13004108"
 
-          git clone --depth 1 --branch "$TARGET_TAG" https://github.com/SagerNet/sing-box.git /tmp/sing-box-src
-          REQUIRED_GO=$(grep -m1 '^go ' /tmp/sing-box-src/go.mod | awk '{print $2}')
-          if [ -z "$REQUIRED_GO" ]; then REQUIRED_GO="1.24.0"; fi
+          rm -rf /tmp/sing-box-src
+          mkdir -p /tmp/sing-box-src
+          cd /tmp/sing-box-src
+          git init
+          git remote add origin https://github.com/SagerNet/sing-box.git
 
-          curl -sSL "https://go.dev/dl/go${REQUIRED_GO}.linux-amd64.tar.gz" -o /tmp/go.tar.gz
+          if git ls-remote --tags origin "refs/tags/${TARGET_TAG}" | grep -q .; then
+            git fetch --depth 1 origin "refs/tags/${TARGET_TAG}:refs/tags/${TARGET_TAG}"
+            git checkout "refs/tags/${TARGET_TAG}"
+          else
+            git fetch --depth 1 origin "$CORE_SHA"
+            git checkout FETCH_HEAD
+          fi
+
+          REQUIRED_GO=$(grep -m1 '^go ' go.mod | awk '{print $2}' || true)
+          if [ -z "$REQUIRED_GO" ]; then
+            REQUIRED_GO="1.24.0"
+          elif echo "$REQUIRED_GO" | grep -Eq '^[0-9]+\.[0-9]+$'; then
+            REQUIRED_GO="${REQUIRED_GO}.0"
+          fi
+          echo "Устанавливаю Go ${REQUIRED_GO}..."
+
+          curl -fsSL "https://go.dev/dl/go${REQUIRED_GO}.linux-amd64.tar.gz" -o /tmp/go.tar.gz
+          sudo rm -rf /usr/local/go
           sudo tar -C /usr/local -xzf /tmp/go.tar.gz
-          export PATH=/usr/local/go/bin:$PATH:$(go env GOPATH)/bin
+          export PATH="/usr/local/go/bin:$PATH:$(/usr/local/go/bin/go env GOPATH)/bin"
           export GOTOOLCHAIN=local
 
           go install -v github.com/sagernet/gomobile/cmd/gomobile@v0.1.12
           go install -v github.com/sagernet/gomobile/cmd/gobind@v0.1.12
           gomobile init
 
-          cd /tmp/sing-box-src
           echo "Собираю через официальный скрипт cmd/internal/build_libbox..."
           go run ./cmd/internal/build_libbox -target android
 
-          AAR_PATH=$(find /tmp/sing-box-src -maxdepth 1 -name "libbox.aar")
+          AAR_PATH=$(find /tmp/sing-box-src -maxdepth 2 -name "libbox.aar" | head -n1 || true)
           if [ -z "$AAR_PATH" ]; then
             echo "❌ build_libbox не создал libbox.aar"
             exit 1
@@ -185,124 +213,19 @@ jobs:
 
       - name: Print embedded core version from libbox.aar (ground truth)
         run: |
+          set -euo pipefail
+          rm -rf /tmp/aar_inspect
           mkdir -p /tmp/aar_inspect
           unzip -o app/libs/libbox.aar -d /tmp/aar_inspect > /dev/null
-          SO_FILE=$(find /tmp/aar_inspect -name "libbox.so" -path "*arm64-v8a*" | head -n1)
+          SO_FILE=$(find /tmp/aar_inspect -name "libbox.so" -path "*arm64-v8a*" | head -n1 || true)
           if [ -n "$SO_FILE" ]; then
             echo "Версия, реально зашитая в $SO_FILE:"
-            strings "$SO_FILE" | grep -E "^v?[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$" | sort -u | head -20
+            strings "$SO_FILE" | grep -E "^v?[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$" | sort -u | head -20 || true
           fi
-          echo "(Для сравнения: целевой тег — $TARGET_TAG)"
+          echo "(Для сравнения: целевой ref — $TARGET_TAG)"
 
       - name: Make gradlew executable
         run: chmod +x gradlew
-
-      - name: Auto-find newest commit of clean upstream that actually compiles
-        if: ${{ github.event.inputs.app_ref == '' }}
-        run: |
-          MAX_ATTEMPTS=15
-          ATTEMPT=0
-          while [ $ATTEMPT -lt $MAX_ATTEMPTS ]; do
-            CURRENT=$(git rev-parse HEAD)
-            echo "Попытка $((ATTEMPT+1))/$MAX_ATTEMPTS: пробую скомпилировать чистый коммит $CURRENT"
-            if ./gradlew :app:compileOtherDebugKotlin --no-daemon; then
-              echo "✅ Коммит $CURRENT компилируется, используем его как базу"
-              break
-            fi
-            echo "❌ Коммит $CURRENT не компилируется, откатываюсь на предыдущий"
-            git reset --hard HEAD~1
-            ATTEMPT=$((ATTEMPT+1))
-          done
-          if [ $ATTEMPT -eq $MAX_ATTEMPTS ]; then
-            echo "❌ За $MAX_ATTEMPTS попыток не нашли компилируемый коммит апстрима"
-            exit 1
-          fi
-
-      - name: Inject custom shortcuts code (self-healing, applied fresh on top of clean base)
-        run: |
-          echo "==> Создаю строковые ресурсы..."
-          mkdir -p app/src/main/res/values
-          cat << 'EOF' > app/src/main/res/values/custom_strings.xml
-          <?xml version="1.0" encoding="utf-8"?>
-          <resources>
-              <string name="shortcut_start_short">Start</string>
-              <string name="shortcut_start_long">Start VPN</string>
-              <string name="shortcut_stop_short">Stop</string>
-              <string name="shortcut_stop_long">Stop VPN</string>
-          </resources>
-          EOF
-
-          echo "==> Создаю shortcuts.xml..."
-          mkdir -p app/src/main/res/xml
-          cat << 'EOF' > app/src/main/res/xml/shortcuts.xml
-          <?xml version="1.0" encoding="utf-8"?>
-          <shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
-              <shortcut
-                  android:shortcutId="start_vpn"
-                  android:enabled="true"
-                  android:icon="@drawable/ic_play_arrow_24"
-                  android:shortcutShortLabel="@string/shortcut_start_short"
-                  android:shortcutLongLabel="@string/shortcut_start_long">
-                  <intent
-                      android:action="io.nekohasekai.sfa.ACTION_START"
-                      android:targetPackage="io.nekohasekai.sfa"
-                      android:targetClass="io.nekohasekai.sfa.compose.MainActivity" />
-              </shortcut>
-              <shortcut
-                  android:shortcutId="stop_vpn"
-                  android:enabled="true"
-                  android:icon="@drawable/ic_stop_24"
-                  android:shortcutShortLabel="@string/shortcut_stop_short"
-                  android:shortcutLongLabel="@string/shortcut_stop_long">
-                  <intent
-                      android:action="io.nekohasekai.sfa.ACTION_STOP"
-                      android:targetPackage="io.nekohasekai.sfa"
-                      android:targetClass="io.nekohasekai.sfa.compose.MainActivity" />
-              </shortcut>
-          </shortcuts>
-          EOF
-
-          echo "==> Патчу AndroidManifest.xml (meta-data для ярлыков)..."
-          if ! grep -q "android.app.shortcuts" app/src/main/AndroidManifest.xml; then
-            sed -i '/\.compose\.MainActivity"/,/<\/activity>/ s/<\/activity>/    <meta-data android:name="android.app.shortcuts" android:resource="@xml\/shortcuts" \/>\n        <\/activity>/' app/src/main/AndroidManifest.xml
-          fi
-
-          echo "==> Патчу вызовы в onCreate/onNewIntent..."
-          sed -i 's/super\.onCreate(savedInstanceState)/super.onCreate(savedInstanceState)\n        if (handleShortcut(intent)) return/' app/src/main/java/io/nekohasekai/sfa/compose/MainActivity.kt
-          sed -i 's/super\.onNewIntent(intent)/super.onNewIntent(intent)\n        if (handleShortcut(intent)) return/' app/src/main/java/io/nekohasekai/sfa/compose/MainActivity.kt
-
-          echo "==> Впрыскиваю саму функцию handleShortcut перед последней закрывающей скобкой класса..."
-          LAST_BRACE_LINE=$(grep -n "^}" app/src/main/java/io/nekohasekai/sfa/compose/MainActivity.kt | tail -1 | cut -d: -f1)
-          if [ -z "$LAST_BRACE_LINE" ]; then
-            echo "❌ Не нашёл закрывающую скобку класса в MainActivity.kt — структура файла изменилась, нужно поправить скрипт"
-            exit 1
-          fi
-          sed -i "${LAST_BRACE_LINE},\$d" app/src/main/java/io/nekohasekai/sfa/compose/MainActivity.kt
-
-          cat << 'EOF' >> app/src/main/java/io/nekohasekai/sfa/compose/MainActivity.kt
-
-              private fun handleShortcut(currentIntent: android.content.Intent?): Boolean {
-                  val action = currentIntent?.action
-                  if (action == "io.nekohasekai.sfa.ACTION_START") {
-                      try { startService() } catch (e: Exception) {}
-                      moveTaskToBack(true)
-                      return false
-                  } else if (action == "io.nekohasekai.sfa.ACTION_STOP") {
-                      try { io.nekohasekai.sfa.bg.BoxService.stop() } catch (e: Exception) {}
-                      finish()
-                      return true
-                  }
-                  return false
-              }
-          }
-          EOF
-
-          echo "==> Проверка после инъекции..."
-          if ! grep -q "handleShortcut" app/src/main/java/io/nekohasekai/sfa/compose/MainActivity.kt; then
-            echo "❌ Инъекция не удалась — handleShortcut не найден после патча"
-            exit 1
-          fi
-          echo "✅ Инъекция успешна"
 
       - name: Configure persistent Android signing
         env:
@@ -313,28 +236,377 @@ jobs:
         run: |
           set -euo pipefail
 
-          test -n "$ANDROID_KEYSTORE_BASE64" || { echo "Не задан secret ANDROID_KEYSTORE_BASE64"; exit 1; }
-          test -n "$KEYSTORE_PASS" || { echo "Не задан secret ANDROID_KEYSTORE_PASSWORD"; exit 1; }
-          test -n "$ALIAS_NAME" || { echo "Не задан secret ANDROID_KEY_ALIAS"; exit 1; }
-          test -n "$ALIAS_PASS" || { echo "Не задан secret ANDROID_KEY_PASSWORD"; exit 1; }
+          test -n "$ANDROID_KEYSTORE_BASE64" || { echo "❌ Не задан secret ANDROID_KEYSTORE_BASE64"; exit 1; }
+          test -n "$KEYSTORE_PASS" || { echo "❌ Не задан secret ANDROID_KEYSTORE_PASSWORD"; exit 1; }
+          test -n "$ALIAS_NAME" || { echo "❌ Не задан secret ANDROID_KEY_ALIAS"; exit 1; }
+          test -n "$ALIAS_PASS" || { echo "❌ Не задан secret ANDROID_KEY_PASSWORD"; exit 1; }
 
           mkdir -p app
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > app/release.keystore
 
+          touch local.properties
+          grep -Ev '^(KEYSTORE_PASS|ALIAS_NAME|ALIAS_PASS)=' local.properties > local.properties.tmp || true
+          mv local.properties.tmp local.properties
           {
             printf 'KEYSTORE_PASS=%s\n' "$KEYSTORE_PASS"
             printf 'ALIAS_NAME=%s\n' "$ALIAS_NAME"
             printf 'ALIAS_PASS=%s\n' "$ALIAS_PASS"
-          } > local.properties
+          } >> local.properties
 
           chmod 600 local.properties app/release.keystore
-          echo "Подпись настроена"
+          echo "✅ Постоянная release-подпись настроена"
 
-      - name: Build APK
-        run: ./gradlew assembleOtherDebug --no-daemon
+      - name: Auto-find newest commit of clean upstream that compiles
+        if: ${{ github.event.inputs.app_ref == '' }}
+        run: |
+          set -euo pipefail
+          MAX_ATTEMPTS=15
+          ATTEMPT=0
+          while [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; do
+            CURRENT=$(git rev-parse HEAD)
+            echo "Попытка $((ATTEMPT+1))/$MAX_ATTEMPTS: проверяю компиляцию коммита $CURRENT"
+            if ./gradlew :app:compileOtherReleaseKotlin --no-daemon; then
+              echo "✅ Коммит $CURRENT компилируется, используем его как базу"
+              break
+            fi
+            echo "❌ Коммит $CURRENT не компилируется, откатываюсь на предыдущий"
+            git reset --hard HEAD~1
+            ATTEMPT=$((ATTEMPT+1))
+          done
+          if [ "$ATTEMPT" -eq "$MAX_ATTEMPTS" ]; then
+            echo "❌ За $MAX_ATTEMPTS попыток не нашли компилируемый коммит апстрима"
+            exit 1
+          fi
 
-      - name: Upload APK
+      - name: Inject headless ShortcutActivity via Gradle overlay (no upstream edits)
+        run: |
+          set -euo pipefail
+          OVERLAY="app/src/otherRelease"
+          mkdir -p "$OVERLAY/java/io/nekohasekai/sfa" \
+                   "$OVERLAY/res/drawable" \
+                   "$OVERLAY/res/values" \
+                   "$OVERLAY/res/xml"
+
+          cat << 'EOF' > "$OVERLAY/res/drawable/ic_shortcut_toggle.xml"
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp"
+              android:height="24dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:fillColor="#2196F3"
+                  android:pathData="M13,3h-2v10h2V3zm4.83,2.17l-1.42,1.42C17.99,7.86 19,9.81 19,12c0,3.87 -3.13,7 -7,7s-7,-3.13 -7,-7c0,-2.19 1.01,-4.14 2.58,-5.42L6.17,5.17C4.23,6.82 3,9.26 3,12c0,4.97 4.03,9 9,9s9,-4.03 9,-9c0,-2.74 -1.23,-5.18 -3.17,-6.83z"/>
+          </vector>
+          EOF
+
+          cat << 'EOF' > "$OVERLAY/res/drawable/ic_shortcut_start.xml"
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp"
+              android:height="24dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:fillColor="#4CAF50"
+                  android:pathData="M8,5v14l11,-7z"/>
+          </vector>
+          EOF
+
+          cat << 'EOF' > "$OVERLAY/res/drawable/ic_shortcut_stop.xml"
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp"
+              android:height="24dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:fillColor="#F44336"
+                  android:pathData="M6,6h12v12H6z"/>
+          </vector>
+          EOF
+
+          cat << 'EOF' > "$OVERLAY/res/values/custom_shortcuts_strings.xml"
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="shortcut_toggle_short">Toggle</string>
+              <string name="shortcut_toggle_long">Toggle VPN</string>
+              <string name="shortcut_start_short">Start</string>
+              <string name="shortcut_start_long">Start VPN</string>
+              <string name="shortcut_stop_short">Stop</string>
+              <string name="shortcut_stop_long">Stop VPN</string>
+          </resources>
+          EOF
+
+          cat << 'EOF' > "$OVERLAY/res/xml/shortcuts.xml"
+          <?xml version="1.0" encoding="utf-8"?>
+          <shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+              <shortcut
+                  android:shortcutId="toggle_vpn"
+                  android:enabled="true"
+                  android:icon="@drawable/ic_shortcut_toggle"
+                  android:shortcutShortLabel="@string/shortcut_toggle_short"
+                  android:shortcutLongLabel="@string/shortcut_toggle_long">
+                  <intent
+                      android:action="io.nekohasekai.sfa.ACTION_TOGGLE"
+                      android:targetPackage="io.nekohasekai.sfa"
+                      android:targetClass="io.nekohasekai.sfa.ShortcutActivity" />
+              </shortcut>
+              <shortcut
+                  android:shortcutId="start_vpn"
+                  android:enabled="true"
+                  android:icon="@drawable/ic_shortcut_start"
+                  android:shortcutShortLabel="@string/shortcut_start_short"
+                  android:shortcutLongLabel="@string/shortcut_start_long">
+                  <intent
+                      android:action="io.nekohasekai.sfa.ACTION_START"
+                      android:targetPackage="io.nekohasekai.sfa"
+                      android:targetClass="io.nekohasekai.sfa.ShortcutActivity" />
+              </shortcut>
+              <shortcut
+                  android:shortcutId="stop_vpn"
+                  android:enabled="true"
+                  android:icon="@drawable/ic_shortcut_stop"
+                  android:shortcutShortLabel="@string/shortcut_stop_short"
+                  android:shortcutLongLabel="@string/shortcut_stop_long">
+                  <intent
+                      android:action="io.nekohasekai.sfa.ACTION_STOP"
+                      android:targetPackage="io.nekohasekai.sfa"
+                      android:targetClass="io.nekohasekai.sfa.ShortcutActivity" />
+              </shortcut>
+          </shortcuts>
+          EOF
+
+          REPLACE_ATTR=""
+          if grep -q "android.app.shortcuts" app/src/main/AndroidManifest.xml; then
+            echo "ℹ️ В апстриме уже есть android.app.shortcuts — применяю tools:replace"
+            REPLACE_ATTR='tools:replace="android:resource"'
+          fi
+
+          cat << EOF > "$OVERLAY/AndroidManifest.xml"
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:tools="http://schemas.android.com/tools">
+              <application>
+                  <activity android:name="io.nekohasekai.sfa.compose.MainActivity">
+                      <meta-data
+                          android:name="android.app.shortcuts"
+                          android:resource="@xml/shortcuts"
+                          ${REPLACE_ATTR} />
+                  </activity>
+
+                  <activity
+                      android:name="io.nekohasekai.sfa.ShortcutActivity"
+                      android:exported="true"
+                      android:excludeFromRecents="true"
+                      android:noHistory="true"
+                      android:taskAffinity=""
+                      android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > "$OVERLAY/java/io/nekohasekai/sfa/ShortcutActivity.kt"
+          package io.nekohasekai.sfa
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.VpnService
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import io.nekohasekai.sfa.bg.BoxService
+          import io.nekohasekai.sfa.bg.ServiceConnection
+          import io.nekohasekai.sfa.compose.MainActivity
+          import io.nekohasekai.sfa.constant.Status
+
+          class ShortcutActivity : Activity(), ServiceConnection.Callback {
+
+              private var connection: ServiceConnection? = null
+              private var handled = false
+              private val timeoutHandler = Handler(Looper.getMainLooper())
+              private val timeoutRunnable = Runnable {
+                  if (!handled) {
+                      handled = true
+                      startOrOpenApp()
+                      finishSilently()
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  when (intent?.action) {
+                      ACTION_START -> {
+                          startOrOpenApp()
+                          finishSilently()
+                      }
+                      ACTION_STOP -> {
+                          runCatching { BoxService.stop() }
+                          finishSilently()
+                      }
+                      ACTION_TOGGLE -> {
+                          val conn = ServiceConnection(this, this)
+                          connection = conn
+                          conn.connect()
+                          timeoutHandler.postDelayed(timeoutRunnable, 1500L)
+                      }
+                      else -> finishSilently()
+                  }
+              }
+
+              override fun onServiceStatusChanged(status: Status) {
+                  if (handled) return
+                  when (status) {
+                      Status.Started, Status.Starting -> {
+                          handled = true
+                          timeoutHandler.removeCallbacks(timeoutRunnable)
+                          runCatching { BoxService.stop() }
+                          finishSilently()
+                      }
+                      Status.Stopped, Status.Stopping -> {
+                          handled = true
+                          timeoutHandler.removeCallbacks(timeoutRunnable)
+                          startOrOpenApp()
+                          finishSilently()
+                      }
+                      else -> Unit
+                  }
+              }
+
+              private fun startOrOpenApp() {
+                  val prepareIntent = VpnService.prepare(this)
+                  if (prepareIntent != null) {
+                      startActivity(
+                          Intent(this, MainActivity::class.java).apply {
+                              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                          }
+                      )
+                  } else {
+                      runCatching { BoxService.start() }
+                  }
+              }
+
+              private fun finishSilently() {
+                  connection?.let { runCatching { it.disconnect() } }
+                  connection = null
+                  finish()
+                  @Suppress("DEPRECATION")
+                  overridePendingTransition(0, 0)
+              }
+
+              override fun onDestroy() {
+                  timeoutHandler.removeCallbacks(timeoutRunnable)
+                  connection?.let { runCatching { it.disconnect() } }
+                  super.onDestroy()
+              }
+
+              companion object {
+                  const val ACTION_START = "io.nekohasekai.sfa.ACTION_START"
+                  const val ACTION_STOP = "io.nekohasekai.sfa.ACTION_STOP"
+                  const val ACTION_TOGGLE = "io.nekohasekai.sfa.ACTION_TOGGLE"
+              }
+          }
+          EOF
+
+          echo "✅ Gradle overlay для ShortcutActivity создан в $OVERLAY"
+
+      - name: Build signed Release APK
+        run: ./gradlew assembleOtherRelease --no-daemon
+
+      - name: Verify arm64-v8a APK signature and merged shortcuts
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)
+          APK=$(find app/build/outputs/apk/other/release -maxdepth 1 -type f -name "*-arm64-v8a*.apk" | head -n1 || true)
+
+          if [ -z "$APK" ]; then
+            echo "❌ APK для arm64-v8a не найден в app/build/outputs/apk/other/release"
+            ls -la app/build/outputs/apk/other/release || true
+            exit 1
+          fi
+
+          echo "==> Проверяю $APK"
+          if [[ "$APK" == *-unsigned.apk ]]; then
+            echo "❌ Собран неподписанный APK ($APK) — проверьте настройки signingConfigs в app/build.gradle.kts"
+            exit 1
+          fi
+
+          CERT_INFO=$("$BUILD_TOOLS/apksigner" verify --print-certs "$APK")
+          echo "$CERT_INFO"
+          if echo "$CERT_INFO" | grep -q "CN=Android Debug"; then
+            echo "❌ APK подписан временным debug-ключом вместо release.keystore"
+            exit 1
+          fi
+
+          MANIFEST_DUMP=$("$BUILD_TOOLS/aapt2" dump xmltree "$APK" --file AndroidManifest.xml)
+          echo "$MANIFEST_DUMP" | grep -q "io.nekohasekai.sfa.ShortcutActivity" || {
+            echo "❌ ShortcutActivity не попала в итоговый AndroidManifest.xml"
+            exit 1
+          }
+          echo "$MANIFEST_DUMP" | grep -q "android.app.shortcuts" || {
+            echo "❌ meta-data android.app.shortcuts не попала в итоговый AndroidManifest.xml"
+            exit 1
+          }
+
+          sha256sum "$APK"
+          echo "✅ Подпись и ярлыки в $APK подтверждены"
+
+      - name: Publish arm64-v8a APK to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          APK=$(find app/build/outputs/apk/other/release -maxdepth 1 -type f -name "*-arm64-v8a*.apk" | head -n1 || true)
+          if [ -z "$APK" ]; then
+            echo "❌ APK для arm64-v8a не найден"
+            exit 1
+          fi
+
+          APK_DIR=$(dirname "$APK")
+          APK_NAME=$(basename "$APK")
+          SHA_FILE="${APK}.sha256"
+          (cd "$APK_DIR" && sha256sum "$APK_NAME") > "$SHA_FILE"
+          APK_SHA256=$(awk '{print $1}' "$SHA_FILE")
+
+          APP_VERSION=$(grep -m1 '^VERSION_NAME=' version.properties | cut -d= -f2- | tr -d '\r\n' || echo "unknown")
+          APP_CODE=$(grep -m1 '^VERSION_CODE=' version.properties | cut -d= -f2- | tr -d '\r\n' || echo "unknown")
+          APP_COMMIT_FULL=$(git rev-parse HEAD)
+          APP_COMMIT_SHORT=$(git rev-parse --short HEAD)
+
+          SAFE_APP=$(echo "$APP_VERSION" | tr -cd 'A-Za-z0-9._-')
+          SAFE_CORE=$(echo "$TARGET_TAG" | tr '/' '-' | tr -cd 'A-Za-z0-9._-')
+          REL_TAG="sfa-${SAFE_APP}-core-${SAFE_CORE}"
+          REL_TITLE="SFA ${APP_VERSION} (core ${TARGET_TAG})"
+
+          cat << EOF > /tmp/release_notes.md
+          ### Сборка sing-box for Android (arm64-v8a + App Shortcuts)
+
+          - **Приложение:** \`${APP_VERSION}\` (versionCode \`${APP_CODE}\`, коммит \`${APP_COMMIT_SHORT}\`)
+          - **Ядро sing-box:** \`${TARGET_TAG}\` (\`${CORE_SHA}\`)
+          - **Ярлыки:** \`Toggle VPN\`, \`Start VPN\`, \`Stop VPN\` (через \`ShortcutActivity\`)
+          - **Файл:** \`${APK_NAME}\`
+          - **SHA-256:** \`${APK_SHA256}\`
+          EOF
+
+          if gh release view "$REL_TAG" >/dev/null 2>&1; then
+            echo "ℹ️ Релиз $REL_TAG уже существует — обновляю APK и описание"
+            gh release upload "$REL_TAG" "$APK" "$SHA_FILE" --clobber
+            gh release edit "$REL_TAG" \
+              --title "$REL_TITLE" \
+              --notes-file /tmp/release_notes.md \
+              --latest
+          else
+            echo "🚀 Создаю новый релиз $REL_TAG"
+            gh release create "$REL_TAG" "$APK" "$SHA_FILE" \
+              --target "$APP_COMMIT_FULL" \
+              --title "$REL_TITLE" \
+              --notes-file /tmp/release_notes.md \
+              --latest
+          fi
+
+          echo "✅ Релиз опубликован: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${REL_TAG}"
+
+      - name: Upload APK (arm64-v8a)
         uses: actions/upload-artifact@v4
         with:
-          name: sing-box-debug
-          path: app/build/outputs/apk/**/*.apk
+          name: sing-box-release-arm64-v8a
+          path: app/build/outputs/apk/other/release/*-arm64-v8a*.apk
+          if-no-files-found: error
